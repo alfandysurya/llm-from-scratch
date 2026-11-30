@@ -8,6 +8,9 @@ CPU smoke test (no dataset needed):
         --batch_size 4 --total_batch_size 512 --max_steps 20
 
 Every field of TrainConfig and GPTConfig below can be overridden with --name value.
+`--preset gpt2` or `--preset modern` sets all architecture switches at once
+(see models/gpt.py); flags given explicitly still win over the preset.
+`--metrics_path run.jsonl` writes machine-readable logs (used by benchmark.py).
 
 What makes it fast:
   * FlashAttention through F.scaled_dot_product_attention (in models/gpt.py)
@@ -25,6 +28,7 @@ architectures plug in by changing `build_model`.
 
 import argparse
 import dataclasses
+import json
 import math
 import os
 import time
@@ -39,9 +43,17 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from data.dataloader import ShardDataLoader, SyntheticDataLoader
 from models.gpt import GPT, GPTConfig
 
+# Fixed prompts so samples from different runs are directly comparable.
+SAMPLE_PROMPTS = [
+    "The most important thing to know about photosynthesis is",
+    "In 1969, the first humans",
+    "Here is a simple way to explain gravity to a child:",
+]
+
 
 @dataclass
 class TrainConfig:
+    preset: str = ""  # "gpt2" or "modern": architecture preset applied before explicit flags
     # data
     data: str = "shards"  # "shards" or "synthetic"
     data_dir: str = "edu_fineweb"
@@ -63,12 +75,15 @@ class TrainConfig:
     device: str = "auto"  # "auto", "cuda", "mps" or "cpu"
     dtype: str = "auto"  # "auto", "bfloat16", "float16" or "float32"
     compile: bool = True
+    tf32: bool = True  # allow TF32 tensor cores for fp32 matmuls (PyTorch's own default is off)
     seed: int = 1337
     # eval / logging / checkpoints
     eval_interval: int = 250
     eval_steps: int = 20
     log_interval: int = 10
-    sample_interval: int = 0  # print a text sample every N steps (0 = off; needs tiktoken)
+    sample_interval: int = 0  # print a text sample every N steps and at the end (0 = off; needs tiktoken)
+    sample_tokens: int = 48  # tokens generated per sample prompt
+    metrics_path: str = ""  # append JSON-lines metrics here (step / eval / sample / final records)
     out_dir: str = "checkpoints"
     ckpt_interval: int = 1000  # 0 = only at the end
     resume: bool = False  # resume from out_dir/latest.pt
@@ -78,19 +93,26 @@ class TrainConfig:
 # --------------------------------------------------------------------------- setup
 
 
-def parse_args():
-    """Build a CLI from the two config dataclasses so every field is overridable."""
+def parse_args(argv=None):
+    """Build a CLI from the two config dataclasses so every field is overridable.
+
+    Order of precedence: explicit flag > --preset > dataclass default."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for cls in (TrainConfig, GPTConfig):
         for f in dataclasses.fields(cls):
             if f.type in (bool, "bool"):
-                parser.add_argument(f"--{f.name}", type=lambda s: s.lower() in ("1", "true", "yes"), default=f.default)
+                typ = lambda s: s.lower() in ("1", "true", "yes")
             else:
                 typ = {"int": int, "float": float, "str": str}.get(f.type, f.type) if isinstance(f.type, str) else f.type
-                parser.add_argument(f"--{f.name}", type=typ, default=f.default)
-    args = vars(parser.parse_args())
-    pick = lambda cls: cls(**{f.name: args[f.name] for f in dataclasses.fields(cls)})
-    return pick(TrainConfig), pick(GPTConfig)
+            parser.add_argument(f"--{f.name}", type=typ, default=argparse.SUPPRESS, help=f"(default: {f.default})")
+    given = vars(parser.parse_args(argv))
+    train_cfg = TrainConfig(**{k: v for k, v in given.items() if k in {f.name for f in dataclasses.fields(TrainConfig)}})
+    model_kw = {k: v for k, v in given.items() if k in {f.name for f in dataclasses.fields(GPTConfig)}}
+    if train_cfg.preset:
+        model_cfg = GPTConfig.from_preset(train_cfg.preset, **model_kw)
+    else:
+        model_cfg = GPTConfig(**model_kw)
+    return train_cfg, model_cfg
 
 
 def setup_distributed(cfg):
@@ -184,16 +206,20 @@ def get_lr(step, cfg):
 # --------------------------------------------------------------------------- main
 
 
-def main():
-    cfg, model_cfg = parse_args()
+def main(argv=None):
+    cfg, model_cfg = parse_args(argv)
     ddp, rank, world, device = setup_distributed(cfg)
     master = rank == 0
     device_type = "cuda" if device.startswith("cuda") else device
     log = print if master else (lambda *a, **k: None)
 
     torch.manual_seed(cfg.seed + rank)
-    # TF32 for any fp32 matmuls that remain (about 8x faster than full fp32 on Ampere+)
-    torch.set_float32_matmul_precision("high")
+    # TF32 for any fp32 matmuls that remain (about 8x faster than full fp32 on Ampere+).
+    # A strict fp32 baseline turns this off with --tf32 false.
+    torch.set_float32_matmul_precision("high" if cfg.tf32 else "highest")
+    if device_type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
+        torch.backends.cudnn.allow_tf32 = cfg.tf32
 
     dtype = pick_dtype(cfg, device_type)
     autocast = (
@@ -210,7 +236,8 @@ def main():
         f"total_batch_size {cfg.total_batch_size} must be divisible by batch_size*context_window*world = {tokens_per_micro}"
     )
     grad_accum = cfg.total_batch_size // tokens_per_micro
-    log(f"device={device} dtype={dtype} world={world} grad_accum={grad_accum} tokens/step={cfg.total_batch_size:,}")
+    log(f"device={device} dtype={dtype} tf32={cfg.tf32} world={world} grad_accum={grad_accum} tokens/step={cfg.total_batch_size:,}")
+    log(f"model: {model_cfg}")
 
     # data
     if cfg.data == "synthetic":
@@ -222,11 +249,12 @@ def main():
 
     # model
     model = build_model(model_cfg).to(device)
-    log(f"model params: {model.num_params() / 1e6:.1f}M")
+    n_params = model.num_params()
+    log(f"model params: {n_params / 1e6:.1f}M")
     raw_model = model
     optimizers = build_optimizers(raw_model, cfg, device_type)
 
-    start_step = 0
+    start_step, train_time = 0, 0.0
     ckpt_path = os.path.join(cfg.out_dir, "latest.pt")
     if cfg.resume and os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
@@ -235,6 +263,7 @@ def main():
             opt.load_state_dict(state)
         train_loader.load_state(ckpt["train_loader"])
         start_step = ckpt["step"] + 1
+        train_time = ckpt.get("train_time", 0.0)
         log(f"resumed from {ckpt_path} at step {start_step}")
 
     if cfg.compile:
@@ -243,6 +272,28 @@ def main():
         model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])])
 
     flops_per_step = raw_model.flops_per_token() * cfg.total_batch_size
+    if device_type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    metrics_file = None
+    if master and cfg.metrics_path:
+        os.makedirs(os.path.dirname(cfg.metrics_path) or ".", exist_ok=True)
+        metrics_file = open(cfg.metrics_path, "a")
+
+    def record(kind, **fields):
+        """One JSON object per line. `train_time_s` counts optimisation steps only
+        (compile time included, eval and sampling excluded), so runs compare fairly."""
+        if metrics_file is None:
+            return
+        metrics_file.write(json.dumps({"type": kind, **fields}) + "\n")
+        metrics_file.flush()
+
+    if start_step == 0:
+        record(
+            "config", params=n_params, device=device, dtype=str(dtype).replace("torch.", ""), world=world,
+            gpu=torch.cuda.get_device_name(device) if device_type == "cuda" else device,
+            train_config=dataclasses.asdict(cfg), model_config=dataclasses.asdict(model_cfg),
+        )
 
     def evaluate():
         model.eval()
@@ -260,6 +311,11 @@ def main():
         model.train()
         return total.item()
 
+    def run_eval(step):
+        val = evaluate()
+        log(f"step {step:6d} | val loss {val:.4f}")
+        record("eval", step=step, tokens=step * cfg.total_batch_size, train_time_s=train_time, val_loss=val)
+
     def save(step):
         if not master:
             return
@@ -269,6 +325,7 @@ def main():
             "optimizers": [o.state_dict() for o in optimizers],
             "train_loader": train_loader.state_dict(),
             "step": step,
+            "train_time": train_time,
             "train_config": dataclasses.asdict(cfg),
             "model_config": dataclasses.asdict(model_cfg),
         }
@@ -276,26 +333,31 @@ def main():
         torch.save(ckpt, tmp)
         os.replace(tmp, ckpt_path)  # atomic, so a crash mid-save never corrupts latest.pt
 
-    def sample(n_tokens=32):
+    def sample(step):
+        if not master:
+            return
         import tiktoken
         enc = tiktoken.get_encoding("gpt2")
         raw_model.eval()
-        idx = torch.tensor([enc.encode("Hello, I'm a language model,")], device=device)
-        with autocast:
-            out = raw_model.generate(idx, n_tokens, top_k=50)
+        for i, prompt in enumerate(SAMPLE_PROMPTS):
+            # same seed for every run, so two models are sampled with the same random draws
+            gen = torch.Generator().manual_seed(1234 + i)
+            idx = torch.tensor([enc.encode(prompt)], device=device)
+            with autocast:
+                out = raw_model.generate(idx, cfg.sample_tokens, temperature=0.8, top_k=50, generator=gen)
+            text = enc.decode([t for t in out[0].tolist() if t < enc.n_vocab])
+            log(f"sample @ {step}: {text!r}")
+            record("sample", step=step, tokens=step * cfg.total_batch_size, prompt=prompt, text=text)
         raw_model.train()
-        log("sample:", enc.decode([t for t in out[0].tolist() if t < enc.n_vocab]))
 
     model.train()
-    last_step = cfg.max_steps - 1
     for step in range(start_step, cfg.max_steps):
-        t0 = time.perf_counter()
-        final = step == last_step
-
-        if cfg.eval_interval and (step % cfg.eval_interval == 0 or final):
-            log(f"step {step:6d} | val loss {evaluate():.4f}")
+        # val loss at `step` = after `step` optimizer updates
+        if cfg.eval_interval and step % cfg.eval_interval == 0:
+            run_eval(step)
         if cfg.sample_interval and step > 0 and step % cfg.sample_interval == 0:
-            sample()
+            sample(step)
+        t0 = time.perf_counter()
 
         # ---- forward / backward with gradient accumulation
         loss_accum = torch.zeros((), device=device)
@@ -328,17 +390,36 @@ def main():
         if device_type == "cuda":
             torch.cuda.synchronize()
         dt = time.perf_counter() - t0
+        train_time += dt
 
-        if step % cfg.log_interval == 0 or final:
-            tok_s = cfg.total_batch_size / dt
+        tok_s = cfg.total_batch_size / dt
+        loss_val = loss_accum.item()
+        record("step", step=step, tokens=(step + 1) * cfg.total_batch_size, train_time_s=train_time,
+               loss=loss_val, lr=lr, dt=dt, tok_s=tok_s)
+        if step % cfg.log_interval == 0 or step == cfg.max_steps - 1:
             mfu = flops_per_step / dt / (cfg.peak_flops * world) if device_type == "cuda" else 0.0
             log(
-                f"step {step:6d} | loss {loss_accum.item():.4f} | lr {lr:.2e} | norm {norm.item():.3f} "
+                f"step {step:6d} | loss {loss_val:.4f} | lr {lr:.2e} | norm {norm.item():.3f} "
                 f"| {dt * 1000:.0f} ms | {tok_s:,.0f} tok/s | MFU {mfu * 100:.1f}%"
             )
 
-        if (cfg.ckpt_interval and step > 0 and step % cfg.ckpt_interval == 0) or final:
+        if (cfg.ckpt_interval and step > 0 and step % cfg.ckpt_interval == 0) or step == cfg.max_steps - 1:
             save(step)
+
+    # final evaluation and samples after the last update
+    final_val = None
+    if cfg.eval_interval:
+        final_val = evaluate()
+        log(f"step {cfg.max_steps:6d} | val loss {final_val:.4f} (final)")
+        record("eval", step=cfg.max_steps, tokens=cfg.max_steps * cfg.total_batch_size,
+               train_time_s=train_time, val_loss=final_val)
+    if cfg.sample_interval:
+        sample(cfg.max_steps)
+    peak_mem = torch.cuda.max_memory_allocated(device) / 1e9 if device_type == "cuda" else None
+    record("final", step=cfg.max_steps, tokens=cfg.max_steps * cfg.total_batch_size, train_time_s=train_time,
+           val_loss=final_val, peak_mem_gb=peak_mem, params=n_params)
+    if metrics_file is not None:
+        metrics_file.close()
 
     if ddp:
         dist.destroy_process_group()
